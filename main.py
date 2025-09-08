@@ -1,70 +1,81 @@
 import tempfile
-import shutil # We need this for the cleanup
+import shutil
 from git import Repo
 from sentence_transformers import SentenceTransformer
 from sklearn.cluster import KMeans
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, HttpUrl
 
-# --- CONFIGURATION ---
-REPO_URL = "https://github.com/tiangolo/fastapi.git" 
+# --- Configuration ---
 MAX_COMMITS = 100
 NUMBER_OF_CLUSTERS = 8
 
-def run():
-    """
-    The main function that runs our analysis from the command line.
-    """
-    print(f"--- Git Archaeologist ---")
-    print(f"Analyzing repository: {REPO_URL}")
+# --- FASTAPI APP ---
+app = FastAPI(
+    title="Git Archaeologist API",
+    description="An API to analyze Git repositories and cluster commit messages.",
+    version="0.1.0",
+)
 
-    # --- NEW: Manual temporary directory handling ---
+# --- REQUEST DATA SHAPE ---
+class RepoRequest(BaseModel):
+    repo_url: HttpUrl
+
+# --- API ENDPOINT ---
+@app.post("/analyze/")
+def analyze_repository(request: RepoRequest):
+    """
+    Clones a Git repository, analyzes its commit history,
+    and returns clustered commit messages.
+    """
+    print(f"--- Received request to analyze: {request.repo_url} ---")
+    
+    # Use our robust manual temp directory handling
     temp_dir = tempfile.mkdtemp()
     print(f"[System] Created temporary directory: {temp_dir}")
     
+    repo = None # Initialize repo to None
     try:
-        # 1. Clone the repository
-        Repo.clone_from(REPO_URL, temp_dir)
+        # Clone the repository
+        Repo.clone_from(str(request.repo_url), temp_dir, depth=MAX_COMMITS)
         repo = Repo(temp_dir)
-
-        # 2. Get the list of commits
+        
+        # Get commits
         branch_name = repo.head.reference
-        print(f"Analyzing branch: '{branch_name}'")
         commits = list(repo.iter_commits(branch_name, max_count=MAX_COMMITS))
         commit_messages = [commit.message.strip().split('\n')[0] for commit in commits]
 
-        # --- THE AI BRAIN (No changes here) ---
-        print("\n[AI Brain] Loading AI model...")
+        # AI Brain
+        print("[AI Brain] Loading model and processing...")
         model = SentenceTransformer('all-MiniLM-L6-v2')
-        print("[AI Brain] Converting commit messages into vectors...")
         embeddings = model.encode(commit_messages)
-        print("[AI Brain] Clustering vectors to find related commits...")
         kmeans = KMeans(n_clusters=NUMBER_OF_CLUSTERS, random_state=0, n_init=10)
         kmeans.fit(embeddings)
         cluster_assignments = kmeans.labels_
-        
-        # --- DISPLAY RESULTS (No changes here) ---
-        print(f"\n--- Found {NUMBER_OF_CLUSTERS} Commit Groups from the latest {len(commits)} commits ---")
+
+        # Organize results
         clustered_commits = {}
         for i, commit_message in enumerate(commit_messages):
-            cluster_id = cluster_assignments[i]
+            cluster_id = int(cluster_assignments[i])
             if cluster_id not in clustered_commits:
                 clustered_commits[cluster_id] = []
             clustered_commits[cluster_id].append(commit_message)
+        
+        print("[System] Analysis complete. Returning results.")
+        # Return the results as JSON
+        return {"clusters": clustered_commits}
 
-        for cluster_id, messages in sorted(clustered_commits.items()):
-            title_words = ' '.join(messages).split()
-            common_word = max(set(title_words), key=title_words.count) if title_words else "N/A"
-            print(f"\n--- Group {cluster_id + 1} (Topic guess: '{common_word}') ---")
-            for message in messages:
-                print(f"- {message}")
+    except Exception as e:
+        print(f"An error occurred: {e}")
+        raise HTTPException(status_code=500, detail=f"An internal error occurred: {e}")
 
     finally:
         print("\n[System] Starting cleanup...")
-        if 'repo' in locals():
+        if repo:
             repo.close()
-        
         shutil.rmtree(temp_dir, ignore_errors=True)
         print("[System] Temporary folder has been cleaned up.")
 
-
-if __name__ == "__main__":
-    run()
+@app.get("/")
+def read_root():
+    return {"message": "Welcome to the Git Archaeologist API! Visit /docs to see the interactive API documentation."}
